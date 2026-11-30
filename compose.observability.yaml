@@ -1,0 +1,76 @@
+x-observed-service: &observed-service
+  command:
+    - uvicorn
+    - autoservice_observability:create_app
+    - --factory
+    - --host
+    - 0.0.0.0
+    - --port
+    - "8000"
+    - --no-access-log
+  volumes:
+    - ./observability/autoservice_observability.py:/code/autoservice_observability.py:ro
+    - app_logs:/var/log/autoservice
+
+services:
+  clients:
+    <<: *observed-service
+  appointments:
+    <<: *observed-service
+  orders:
+    <<: *observed-service
+  diagnostics:
+    <<: *observed-service
+  repairs:
+    <<: *observed-service
+  warehouse:
+    <<: *observed-service
+  billing:
+    <<: *observed-service
+  payments:
+    <<: *observed-service
+
+  prometheus:
+    image: prom/prometheus:v3.13.5
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+
+  loki:
+    image: grafana/loki:3.5.0
+    command: ["-config.file=/etc/loki/local-config.yaml"]
+    ports:
+      - "127.0.0.1:3100:3100"
+    volumes:
+      - loki_data:/tmp/loki
+
+  alloy:
+    image: grafana/alloy:v1.21.2
+    command: ["run", "--storage.path=/var/lib/alloy", "/etc/alloy/config.alloy"]
+    depends_on:
+      - loki
+    volumes:
+      - ./observability/config.alloy:/etc/alloy/config.alloy:ro
+      - app_logs:/var/log/autoservice:ro
+      - alloy_data:/var/lib/alloy
+
+  grafana:
+    image: grafana/grafana:12.3.1
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      - prometheus
+      - loki
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/etc/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+
+volumes:
+  app_logs:
+  prometheus_data:
+  loki_data:
+  alloy_data:
+  grafana_data:

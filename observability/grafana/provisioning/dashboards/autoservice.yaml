@@ -1,0 +1,9 @@
+apiVersion: 1
+
+providers:
+  - name: autoservice
+    folder: Автосервис
+    type: file
+    updateIntervalSeconds: 15
+    options:
+      path: /etc/grafana/dashboards

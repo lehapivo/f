@@ -1,0 +1,213 @@
+{
+  "title": "Автосервис — наблюдаемость",
+  "uid": "autoservice-red",
+  "schemaVersion": 41,
+  "version": 1,
+  "refresh": "10s",
+  "time": {
+    "from": "now-15m",
+    "to": "now"
+  },
+  "tags": [
+    "autoservice"
+  ],
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Интенсивность HTTP-запросов",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "autoservice-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "autoservice-prometheus"
+          },
+          "expr": "sum by (service) (rate(autoservice_http_requests_total[1m]))",
+          "legendFormat": "{{service}}",
+          "refId": "A",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom"
+        }
+      }
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Доля HTTP 5xx",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "autoservice-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "autoservice-prometheus"
+          },
+          "expr": "100 * ((sum by (service) (rate(autoservice_http_requests_total{status=~\"5..\"}[1m])) or (0 * sum by (service) (rate(autoservice_http_requests_total[1m])))) / (sum by (service) (rate(autoservice_http_requests_total[1m])) > 0))",
+          "legendFormat": "{{service}}",
+          "refId": "A",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom"
+        }
+      }
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "95-й процентиль времени ответа",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "autoservice-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "autoservice-prometheus"
+          },
+          "expr": "histogram_quantile(0.95, sum by (service, le) (rate(autoservice_http_request_duration_seconds_bucket[1m])))",
+          "legendFormat": "{{service}}",
+          "refId": "A",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom"
+        }
+      }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Доступные цели Prometheus из восьми",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "autoservice-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "autoservice-prometheus"
+          },
+          "expr": "sum(up{job=\"autoservice\"})",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "textMode": "value",
+        "colorMode": "value"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "max": 8
+        }
+      }
+    },
+    {
+      "id": 5,
+      "type": "logs",
+      "title": "Журнал HTTP-запросов",
+      "datasource": {
+        "type": "loki",
+        "uid": "autoservice-loki"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 24,
+        "h": 10
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "autoservice-loki"
+          },
+          "expr": "{job=\"autoservice\"}",
+          "refId": "A",
+          "queryType": "range"
+        }
+      ],
+      "options": {
+        "showTime": true,
+        "wrapLogMessage": true,
+        "showLabels": false,
+        "sortOrder": "Descending"
+      }
+    }
+  ]
+}

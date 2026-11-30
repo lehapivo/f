@@ -1,6 +1,9 @@
-name: Tests
+name: Autoservice CI/CD
 
-on: [push, pull_request]
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
 
 env:
   SERVICES: clients appointments orders diagnostics repairs warehouse billing payments
@@ -57,14 +60,20 @@ jobs:
   component:
     needs: [unit, integration]
     runs-on: ubuntu-latest
+    env:
+      COMPOSE_FILE: docker-compose.yaml:compose.observability.yaml
+      SAVE_DOCKERHUB: ${{ github.event_name != 'pull_request' && github.repository == 'lehapivo/f' && github.ref == 'refs/heads/autoservice-pr9-10' }}
+      SAVE_YC: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/autoservice-pr9-10' && vars.AUTOSERVICE_DEPLOY_YC == 'true' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - run: pip install -r clients_service/requirements-dev.txt
-      - name: Build images and start the stand
-        run: docker compose up --build -d --wait
+      - name: Build all eight service images
+        run: docker compose build $SERVICES
+      - name: Start the stand with observability
+        run: docker compose up --no-build -d --wait
       - run: docker compose ps
       - name: Component tests of every service
         run: |
@@ -76,7 +85,98 @@ jobs:
           done
       - name: End-to-end scenario
         run: python e2e/scenario.py
+      - name: Check Prometheus metrics and Loki logs
+        run: python observability/smoke.py
+      - name: Save the tested payments image
+        if: env.SAVE_DOCKERHUB == 'true'
+        run: docker save autoservice-payments:latest --output payments-image.tar
+      - uses: actions/upload-artifact@v4
+        if: env.SAVE_DOCKERHUB == 'true'
+        with:
+          name: payments-image
+          path: payments-image.tar
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
+      - name: Save the tested clients image
+        if: env.SAVE_YC == 'true'
+        run: docker save autoservice-clients:latest --output clients-image.tar
+      - uses: actions/upload-artifact@v4
+        if: env.SAVE_YC == 'true'
+        with:
+          name: clients-image
+          path: clients-image.tar
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
       - if: failure()
         run: docker compose logs --no-color
       - if: always()
         run: docker compose down -v
+
+  publish-payments:
+    needs: component
+    if: github.event_name != 'pull_request' && github.repository == 'lehapivo/f' && github.ref == 'refs/heads/autoservice-pr9-10'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: payments-image
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+      - name: Push payments image to Docker Hub
+        run: |
+          docker load --input payments-image.tar
+          image="docker.io/lehapivo/autoservice-payments:${GITHUB_SHA}"
+          docker tag autoservice-payments:latest "$image"
+          docker push "$image"
+
+  deploy-clients:
+    needs: component
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/autoservice-pr9-10' && vars.AUTOSERVICE_DEPLOY_YC == 'true'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: autoservice-yc-clients
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: clients-image
+      - name: Verify cloud runtime configuration
+        env:
+          POSTGRES_URL: ${{ secrets.ENV_POSTGRES_URL }}
+          AMQP_URL: ${{ secrets.ENV_AMQP_URL }}
+        run: |
+          : "${POSTGRES_URL:?Set the cloud PostgreSQL URL}"
+          : "${AMQP_URL:?Set the cloud RabbitMQ URL}"
+      - uses: docker/login-action@v3
+        with:
+          registry: cr.yandex
+          username: json_key
+          password: ${{ secrets.YC_KEYS }}
+      - name: Push clients image to Yandex Container Registry
+        id: clients-image
+        env:
+          YC_REGISTRY_ID: ${{ secrets.YC_REGISTRY_ID }}
+        run: |
+          docker load --input clients-image.tar
+          image="cr.yandex/${YC_REGISTRY_ID}/autoservice-clients:${GITHUB_SHA}"
+          docker tag autoservice-clients:latest "$image"
+          docker push "$image"
+          printf 'url=%s\n' "$image" >> "$GITHUB_OUTPUT"
+      - name: Deploy the clients revision
+        uses: yc-actions/yc-sls-container-deploy@v1
+        with:
+          yc-sa-json-credentials: ${{ secrets.YC_KEYS }}
+          container-name: ${{ secrets.YC_CONTAINER_NAME }}
+          folder-id: ${{ secrets.YC_FOLDER_ID }}
+          revision-image-url: ${{ steps.clients-image.outputs.url }}
+          revision-service-account-id: ${{ secrets.YC_SA_ID }}
+          revision-network-id: ${{ vars.YC_NETWORK_ID }}
+          revision-memory: 512Mb
+          revision-execution-timeout: 60
+          revision-env: |
+            POSTGRES_URL=${{ secrets.ENV_POSTGRES_URL }}
+            AMQP_URL=${{ secrets.ENV_AMQP_URL }}

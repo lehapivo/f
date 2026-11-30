@@ -1,0 +1,23 @@
+global:
+  scrape_interval: 5s
+
+scrape_configs:
+  - job_name: autoservice
+    metrics_path: /metrics/
+    static_configs:
+      - targets: ["clients:8000"]
+        labels: {service: clients}
+      - targets: ["appointments:8000"]
+        labels: {service: appointments}
+      - targets: ["orders:8000"]
+        labels: {service: orders}
+      - targets: ["diagnostics:8000"]
+        labels: {service: diagnostics}
+      - targets: ["repairs:8000"]
+        labels: {service: repairs}
+      - targets: ["warehouse:8000"]
+        labels: {service: warehouse}
+      - targets: ["billing:8000"]
+        labels: {service: billing}
+      - targets: ["payments:8000"]
+        labels: {service: payments}
