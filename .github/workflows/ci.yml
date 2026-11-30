@@ -9,6 +9,26 @@ env:
   SERVICES: clients appointments orders diagnostics repairs warehouse billing payments
 
 jobs:
+  yc-config:
+    name: Check Yandex Cloud settings
+    if: github.repository == 'lehapivo/f' && github.ref == 'refs/heads/autoservice-pr9-10' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate configuration without printing credentials
+        env:
+          DEPLOY_ENABLED: ${{ vars.AUTOSERVICE_DEPLOY_YC }}
+          YC_KEYS: ${{ secrets.YC_KEYS }}
+          YC_REGISTRY_ID: ${{ secrets.YC_REGISTRY_ID }}
+          YC_FOLDER_ID: ${{ secrets.YC_FOLDER_ID }}
+          YC_CONTAINER_NAME: ${{ secrets.YC_CONTAINER_NAME }}
+          YC_SA_ID: ${{ secrets.YC_SA_ID }}
+          ENV_POSTGRES_URL: ${{ secrets.ENV_POSTGRES_URL }}
+          ENV_AMQP_URL: ${{ secrets.ENV_AMQP_URL }}
+        run: |
+          bash -n operations/yandex/bootstrap.sh
+          python3 operations/yandex/check_config.py
+
   unit:
     runs-on: ubuntu-latest
     strategy:
@@ -63,7 +83,7 @@ jobs:
     env:
       COMPOSE_FILE: docker-compose.yaml:compose.observability.yaml
       SAVE_DOCKERHUB: ${{ github.event_name != 'pull_request' && github.repository == 'lehapivo/f' && github.ref == 'refs/heads/autoservice-pr9-10' }}
-      SAVE_YC: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/autoservice-pr9-10' && vars.AUTOSERVICE_DEPLOY_YC == 'true' }}
+      SAVE_YC: ${{ github.repository == 'lehapivo/f' && github.ref == 'refs/heads/autoservice-pr9-10' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && vars.AUTOSERVICE_DEPLOY_YC == 'true' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -134,8 +154,8 @@ jobs:
           docker push "$image"
 
   deploy-clients:
-    needs: component
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/autoservice-pr9-10' && vars.AUTOSERVICE_DEPLOY_YC == 'true'
+    needs: [component, yc-config]
+    if: github.repository == 'lehapivo/f' && github.ref == 'refs/heads/autoservice-pr9-10' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && vars.AUTOSERVICE_DEPLOY_YC == 'true'
     runs-on: ubuntu-latest
     concurrency:
       group: autoservice-yc-clients
@@ -144,18 +164,16 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: clients-image
-      - name: Verify cloud runtime configuration
-        env:
-          POSTGRES_URL: ${{ secrets.ENV_POSTGRES_URL }}
-          AMQP_URL: ${{ secrets.ENV_AMQP_URL }}
-        run: |
-          : "${POSTGRES_URL:?Set the cloud PostgreSQL URL}"
-          : "${AMQP_URL:?Set the cloud RabbitMQ URL}"
+      - name: Obtain short-lived Yandex Cloud IAM token
+        id: yc-token
+        uses: yc-actions/yc-iam-token@5966c246d18b1f8bd02e98f7cfeb57f880f6afdc # v1
+        with:
+          yc-sa-json-credentials: ${{ secrets.YC_KEYS }}
       - uses: docker/login-action@v3
         with:
           registry: cr.yandex
-          username: json_key
-          password: ${{ secrets.YC_KEYS }}
+          username: iam
+          password: ${{ steps.yc-token.outputs.token }}
       - name: Push clients image to Yandex Container Registry
         id: clients-image
         env:
@@ -167,9 +185,10 @@ jobs:
           docker push "$image"
           printf 'url=%s\n' "$image" >> "$GITHUB_OUTPUT"
       - name: Deploy the clients revision
-        uses: yc-actions/yc-sls-container-deploy@v1
+        id: yc-revision
+        uses: yc-actions/yc-sls-container-deploy@a67620d5343a4a07bd08e1880356dd9449e5c7e5 # v3
         with:
-          yc-sa-json-credentials: ${{ secrets.YC_KEYS }}
+          yc-iam-token: ${{ steps.yc-token.outputs.token }}
           container-name: ${{ secrets.YC_CONTAINER_NAME }}
           folder-id: ${{ secrets.YC_FOLDER_ID }}
           revision-image-url: ${{ steps.clients-image.outputs.url }}
@@ -180,3 +199,30 @@ jobs:
           revision-env: |
             POSTGRES_URL=${{ secrets.ENV_POSTGRES_URL }}
             AMQP_URL=${{ secrets.ENV_AMQP_URL }}
+      - name: Verify the private clients endpoint
+        env:
+          IAM_TOKEN: ${{ steps.yc-token.outputs.token }}
+          CONTAINER_ID: ${{ steps.yc-revision.outputs.id }}
+          REVISION_ID: ${{ steps.yc-revision.outputs.rev }}
+        run: |
+          if ! [[ "$CONTAINER_ID" =~ ^[a-z0-9]+$ && "$REVISION_ID" =~ ^[a-z0-9]+$ ]]; then
+            echo 'Deployment did not return a container ID and a revision ID.' >&2
+            exit 1
+          fi
+          endpoint="https://${CONTAINER_ID}.containers.yandexcloud.net"
+          curl --fail --silent --show-error --connect-timeout 10 --max-time 70 \
+            --retry 3 --retry-delay 3 --retry-all-errors \
+            -H "Authorization: Bearer $IAM_TOKEN" "$endpoint/health" \
+            | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(d.get("status") != "ok" or d.get("service") != "clients")'
+          status=$(curl --silent --show-error --connect-timeout 10 --max-time 70 \
+            -H "Authorization: Bearer $IAM_TOKEN" \
+            -o "$RUNNER_TEMP/yc-clients-lookup.json" -w '%{http_code}' \
+            "$endpoint/api/clients/00000000-0000-0000-0000-000000000000")
+          if [[ "$status" != 404 ]]; then
+            echo "Database lookup returned HTTP $status instead of HTTP 404." >&2
+            exit 1
+          fi
+          python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(d.get("error") != "client_not_found")' \
+            <"$RUNNER_TEMP/yc-clients-lookup.json"
+          printf 'Non-mutating PostgreSQL lookup returned client_not_found.\n'
+          printf 'Yandex Cloud revision %s: GET /health returned OK.\n' "$REVISION_ID"
