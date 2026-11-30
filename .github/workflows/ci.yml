@@ -27,6 +27,7 @@ jobs:
           ENV_AMQP_URL: ${{ secrets.ENV_AMQP_URL }}
         run: |
           bash -n operations/yandex/bootstrap.sh
+          bash -n operations/yandex/vps.sh
           python3 operations/yandex/check_config.py
 
   unit:
