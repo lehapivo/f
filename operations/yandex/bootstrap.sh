@@ -17,7 +17,9 @@ pending_key=
 
 cleanup() {
     if [[ -n "$pending_key" ]]; then
-        yc iam key delete "$pending_key" >/dev/null +            || echo "Delete the unused Yandex Cloud key $pending_key in IAM." >&2
+        if ! yc iam key delete "$pending_key" >/dev/null; then
+            echo "Delete the unused Yandex Cloud key $pending_key in IAM." >&2
+        fi
     fi
     rm -rf -- "$work"
 }
@@ -81,6 +83,10 @@ yc resource-manager folder add-access-binding "$folder_id" \
     --role serverless-containers.editor --service-account-id "$deploy_sa" >/dev/null
 yc resource-manager folder add-access-binding "$folder_id" \
     --role serverless-containers.containerInvoker --service-account-id "$deploy_sa" >/dev/null
+if [[ -n "$network_id" ]]; then
+    yc resource-manager folder add-access-binding "$folder_id" \
+        --role vpc.user --service-account-id "$deploy_sa" >/dev/null
+fi
 yc iam service-account add-access-binding "$runtime_sa" \
     --role iam.serviceAccounts.user --subject "serviceAccount:$deploy_sa" >/dev/null
 
