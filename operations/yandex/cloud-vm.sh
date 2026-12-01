@@ -6,7 +6,6 @@ umask 077
 folder=$1
 network=$2
 repo=lehapivo/f
-zone=ru-central1-a
 name=autoservice-pr9-backends
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
@@ -59,9 +58,13 @@ resource_id() {
 }
 
 yc resource-manager folder get "$folder" --format json >/dev/null
-subnet=$(yc vpc subnet list --folder-id "$folder" --format json |
-    jq -er --arg net "$network" --arg zone "$zone" \
-        '[.[] | select(.network_id == $net and .zone_id == $zone)][0].id')
+subnet_choices=$(yc vpc subnet list --folder-id "$folder" --format json |
+    jq -er --arg net "$network" '
+        [.[] | select(.network_id == $net)] | group_by(.zone_id) | map(.[0])
+        | sort_by(if .zone_id == "ru-central1-d" then 0
+                  elif .zone_id == "ru-central1-a" then 2 else 1 end, .zone_id)
+        | .[] | [.zone_id, .id] | @tsv
+    ') || die "No subnets found for network $network."
 vm_id=$(resource_id "$name" compute instance)
 failed_vm=
 if [[ -n "$vm_id" && "${AUTOSERVICE_REPLACE_FAILED:-}" == yes ]]; then
@@ -239,15 +242,27 @@ CONFIG
         yc compute instance update "$failed_vm" --new-name "$old_name" >/dev/null
         say "The old VM was retained as $old_name."
     fi
-    say 'Creating one VM in ru-central1-a (2 vCPU at 20%, 2 GB RAM, 15 GB HDD).'
     vm_hostname="$name-$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
-    vm_id=$(yc compute instance create --name "$name" --hostname "$vm_hostname" \
-        --folder-id "$folder" --zone "$zone" --labels project=autoservice-pr9 \
-        --platform standard-v3 --cores 2 --core-fraction 20 --memory 2 \
-        --create-boot-disk "image-id=$image,size=15,type=network-hdd" \
-        --network-interface "subnet-id=$subnet,nat-ip-version=ipv4,security-group-ids=$group" \
-        --service-account-id "$account" --metadata-from-file "user-data=$work/cloud-init.yaml" \
-        --format json | jq -er .id)
+    while IFS=$'\t' read -r zone subnet; do
+        say "Creating one VM in $zone (2 vCPU at 20%, 2 GB RAM, 15 GB HDD)."
+        if yc compute instance create --name "$name" --hostname "$vm_hostname" \
+            --folder-id "$folder" --zone "$zone" --labels project=autoservice-pr9 \
+            --platform standard-v3 --cores 2 --core-fraction 20 --memory 2 \
+            --create-boot-disk "image-id=$image,size=15,type=network-hdd" \
+            --network-interface "subnet-id=$subnet,nat-ip-version=ipv4,security-group-ids=$group" \
+            --service-account-id "$account" --metadata-from-file "user-data=$work/cloud-init.yaml" \
+            --format json >"$work/create.json" 2>"$work/create.stderr"; then
+            vm_id=$(jq -er .id "$work/create.json")
+            break
+        fi
+        if grep -Fq 'The limit on total size of network-hdd disks has exceeded for zone' "$work/create.stderr"; then
+            say "HDD quota exhausted in $zone. Trying another subnet."
+        else
+            cat "$work/create.stderr" >&2
+            die "VM creation failed in $zone."
+        fi
+    done <<<"$subnet_choices"
+    [[ -n "$vm_id" ]] || die 'No subnet has available quota for a 15 GB HDD.'
 fi
 
 say "VM ID: $vm_id. Waiting for PostgreSQL and RabbitMQ to accept authenticated connections."
