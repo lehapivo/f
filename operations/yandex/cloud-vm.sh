@@ -2,7 +2,7 @@
 set -euo pipefail
 umask 077
 
-[[ $# == 2 ]] || { echo 'Usage: bash cloud-vm.sh FOLDER_ID NETWORK_ID' >&2; exit 2; }
+[[ $# == 2 || $# == 3 ]] || { echo 'Usage: bash cloud-vm.sh FOLDER_ID NETWORK_ID [IMAGE_ID]' >&2; exit 2; }
 folder=$1
 network=$2
 repo=lehapivo/f
@@ -63,21 +63,46 @@ subnet=$(yc vpc subnet list --folder-id "$folder" --format json |
     jq -er --arg net "$network" --arg zone "$zone" \
         '[.[] | select(.network_id == $net and .zone_id == $zone)][0].id')
 vm_id=$(resource_id "$name" compute instance)
+read_image() {
+    local candidate
+    candidate=$(yc compute image get --id "$1" --format json 2>/dev/null) || return 1
+    jq -ec '
+        select((.id | type) == "string" and
+            (.status // "READY") == "READY" and
+            (.os.type // "LINUX") == "LINUX" and
+            ((.min_disk_size // .size // 0) | tonumber) <= 16106127360)
+    ' <<<"$candidate"
+}
+
 if [[ -z "$vm_id" ]]; then
-    catalog=$(yc compute image list --folder-id standard-images --limit 0 --format json)
-    preferred='["ubuntu-2404-lts","ubuntu-2404-lts-oslogin","ubuntu-24-04-lts","ubuntu-24-04-lts-oslogin","ubuntu-2204-lts","ubuntu-2204-lts-oslogin","ubuntu-22-04-lts","ubuntu-22-04-lts-oslogin"]'
-    if ! selected=$(jq -ec --argjson preferred "$preferred" '
-        [ .[]? | select((.status // "READY") == "READY") |
-          select(((.min_disk_size // .size // 0) | tonumber) <= 16106127360) ]
-        | sort_by(.created_at) | reverse as $available
-        | first($preferred[] as $family | $available[] | select(.family == $family))
-    ' <<<"$catalog"); then
-        say 'Ubuntu families visible in this cloud:' >&2
-        jq -r '[.[]? | .family // empty | select(startswith("ubuntu-"))] | unique[]' <<<"$catalog" >&2
-        die 'No compatible Ubuntu 24.04 or 22.04 LTS image for the 15 GB boot disk.'
+    selected=
+    catalog='[]'
+    if [[ -n "${3:-}" ]]; then
+        selected=$(read_image "$3") || die "Image $3 is unavailable or needs a boot disk larger than 15 GB."
+    else
+        if catalog=$(yc compute image list --folder-id standard-images --limit 1000 --format json); then
+            preferred='["ubuntu-2404-lts","ubuntu-2404-lts-oslogin","ubuntu-24-04-lts","ubuntu-24-04-lts-oslogin","ubuntu-2204-lts","ubuntu-2204-lts-oslogin","ubuntu-22-04-lts","ubuntu-22-04-lts-oslogin"]'
+            selected=$(jq -ec --argjson preferred "$preferred" '
+                [ .[]? | select((.status // "READY") == "READY") |
+                  select(((.min_disk_size // .size // 0) | tonumber) <= 16106127360) ]
+                | sort_by(.created_at) | reverse as $available
+                | first($preferred[] as $family | $available[] | select(.family == $family))
+            ' <<<"$catalog") || selected=
+        fi
+        if [[ -z "$selected" ]]; then
+            say 'Trying published Ubuntu images by ID.'
+            for candidate in fd8u4slqk48lj887qjad fd849rcpqs7mf5d38vg5 fd8q6gfc9v3vfhj3jmg1; do
+                if selected=$(read_image "$candidate"); then break; fi
+            done
+        fi
+        if [[ -z "$selected" ]]; then
+            say 'Ubuntu families returned by the Compute Cloud catalog:' >&2
+            [[ -z "$catalog" ]] || jq -r '[.[]? | .family // empty | select(startswith("ubuntu-"))] | unique[]' <<<"$catalog" >&2
+            die 'No compatible image resolved. Choose Ubuntu in Compute Cloud and pass its image ID as the third argument.'
+        fi
     fi
     image=$(jq -er .id <<<"$selected")
-    say "Selected Ubuntu image: $(jq -er .family <<<"$selected") ($image)"
+    say "Selected Ubuntu image: $(jq -er '.family // .name // .id' <<<"$selected") ($image)"
 fi
 ensure_github
 say 'Preparing the VM security group and Lockbox credentials.'
