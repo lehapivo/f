@@ -58,16 +58,28 @@ resource_id() {
              else error("A resource with this name belongs to another setup") end'
 }
 
-ensure_github
 yc resource-manager folder get "$folder" --format json >/dev/null
 subnet=$(yc vpc subnet list --folder-id "$folder" --format json |
     jq -er --arg net "$network" --arg zone "$zone" \
         '[.[] | select(.network_id == $net and .zone_id == $zone)][0].id')
 vm_id=$(resource_id "$name" compute instance)
 if [[ -z "$vm_id" ]]; then
-    image=$(yc compute image get-latest-from-family ubuntu-2404-lts-oslogin \
-        --folder-id standard-images --format json | jq -er .id)
+    catalog=$(yc compute image list --folder-id standard-images --limit 0 --format json)
+    preferred='["ubuntu-2404-lts","ubuntu-2404-lts-oslogin","ubuntu-24-04-lts","ubuntu-24-04-lts-oslogin","ubuntu-2204-lts","ubuntu-2204-lts-oslogin","ubuntu-22-04-lts","ubuntu-22-04-lts-oslogin"]'
+    if ! selected=$(jq -ec --argjson preferred "$preferred" '
+        [ .[]? | select((.status // "READY") == "READY") |
+          select(((.min_disk_size // .size // 0) | tonumber) <= 16106127360) ]
+        | sort_by(.created_at) | reverse as $available
+        | first($preferred[] as $family | $available[] | select(.family == $family))
+    ' <<<"$catalog"); then
+        say 'Ubuntu families visible in this cloud:' >&2
+        jq -r '[.[]? | .family // empty | select(startswith("ubuntu-"))] | unique[]' <<<"$catalog" >&2
+        die 'No compatible Ubuntu 24.04 or 22.04 LTS image for the 15 GB boot disk.'
+    fi
+    image=$(jq -er .id <<<"$selected")
+    say "Selected Ubuntu image: $(jq -er .family <<<"$selected") ($image)"
 fi
+ensure_github
 say 'Preparing the VM security group and Lockbox credentials.'
 group=$(resource_id "$name" vpc security-group)
 if [[ -z "$group" ]]; then
