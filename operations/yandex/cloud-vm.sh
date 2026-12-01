@@ -31,7 +31,7 @@ ensure_github() {
         export PATH="$work/$archive/bin:$PATH"
     fi
     if ! gh auth status --hostname github.com >/dev/null 2>&1; then
-        export GH_CONFIG_DIR="$work/gh-config"
+        export GH_CONFIG_DIR="${GH_CONFIG_DIR:-$work/gh-config}"
         GH_BROWSER=true gh auth login --hostname github.com --web --git-protocol https --skip-ssh-key
     fi
     [[ "$(gh api user --jq .login)" == lehapivo ]] || die 'Sign in to GitHub as lehapivo.'
@@ -112,7 +112,7 @@ if [[ -z "$group" ]]; then
         --folder-id "$folder" --network-id "$network" \
         --rule 'direction=ingress,protocol=tcp,port=5432,v4-cidrs=[198.19.0.0/16]' \
         --rule 'direction=ingress,protocol=tcp,port=5672,v4-cidrs=[198.19.0.0/16]' \
-        --rule 'direction=egress,protocol=any,v4-cidrs=[0.0.0.0/0]' --format json | jq -er .id)
+        --rule 'direction=egress,protocol=any,from-port=0,to-port=65535,v4-cidrs=[0.0.0.0/0]' --format json | jq -er .id)
 fi
 [[ "$(yc vpc security-group get "$group" --format json | jq -er .network_id)" == "$network" ]] ||
     die 'The existing security group is in a different network.'
