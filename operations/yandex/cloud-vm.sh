@@ -1,0 +1,217 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+[[ $# == 2 ]] || { echo 'Usage: bash cloud-vm.sh FOLDER_ID NETWORK_ID' >&2; exit 2; }
+folder=$1
+network=$2
+repo=lehapivo/f
+zone=ru-central1-a
+name=autoservice-pr9-backends
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+
+say() { printf '%s\n' "$*"; }
+die() { say "$*" >&2; exit 1; }
+for program in yc jq curl python3; do
+    command -v "$program" >/dev/null || die "Missing command: $program"
+done
+
+ensure_github() {
+    if ! command -v gh >/dev/null; then
+        local arch hash archive
+        case "$(uname -m)" in
+            x86_64) arch=amd64; hash=a476449fa9625413c54a3734eded62e9e480e49f421ff08e7f3b3879c059a033 ;;
+            aarch64) arch=arm64; hash=5e8a0c51e1a8345f36bd0b8bb88604b6a5388df16f3ab3e3b9b6d794fa223a67 ;;
+            *) die "Unsupported Cloud Shell architecture: $(uname -m)" ;;
+        esac
+        archive="gh_2.106.0_linux_$arch"
+        curl -fsSL "https://github.com/cli/cli/releases/download/v2.106.0/$archive.tar.gz" -o "$work/gh.tar.gz"
+        (cd "$work" && printf '%s  gh.tar.gz\n' "$hash" | sha256sum -c - && tar -xzf gh.tar.gz)
+        export PATH="$work/$archive/bin:$PATH"
+    fi
+    if ! gh auth status --hostname github.com >/dev/null 2>&1; then
+        export GH_CONFIG_DIR="$work/gh-config"
+        GH_BROWSER=true gh auth login --hostname github.com --web --git-protocol https --skip-ssh-key
+    fi
+    [[ "$(gh api user --jq .login)" == lehapivo ]] || die 'Sign in to GitHub as lehapivo.'
+    local names required
+    names=$(gh secret list -R "$repo" --json name --jq '.[].name')
+    for required in YC_KEYS YC_REGISTRY_ID YC_FOLDER_ID YC_CONTAINER_NAME YC_SA_ID; do
+        if ! grep -Fxq "$required" <<<"$names"; then
+            say 'Completing the GitHub secrets. Press Enter at the two database URL prompts.'
+            curl -fsSL 'https://raw.githubusercontent.com/lehapivo/f/e32f0973992a09476e9fca018c5aa88f2fb9f7ad/operations/yandex/bootstrap.sh' \
+                -o "$work/bootstrap.sh"
+            bash "$work/bootstrap.sh" "$folder" "$network"
+            break
+        fi
+    done
+}
+
+resource_id() {
+    local resource_name=$1
+    shift
+    yc "$@" list --folder-id "$folder" --format json |
+        jq -r --arg name "$resource_name" \
+            '.[] | select(.name == $name) |
+             if .labels.project == "autoservice-pr9" then .id
+             else error("A resource with this name belongs to another setup") end'
+}
+
+ensure_github
+yc resource-manager folder get "$folder" --format json >/dev/null
+subnet=$(yc vpc subnet list --folder-id "$folder" --format json |
+    jq -er --arg net "$network" --arg zone "$zone" \
+        '[.[] | select(.network_id == $net and .zone_id == $zone)][0].id')
+vm_id=$(resource_id "$name" compute instance)
+if [[ -z "$vm_id" ]]; then
+    image=$(yc compute image get-latest-from-family ubuntu-2404-lts-oslogin \
+        --folder-id standard-images --format json | jq -er .id)
+fi
+say 'Preparing the VM security group and Lockbox credentials.'
+group=$(resource_id "$name" vpc security-group)
+if [[ -z "$group" ]]; then
+    group=$(yc vpc security-group create --name "$name" --labels project=autoservice-pr9 \
+        --folder-id "$folder" --network-id "$network" \
+        --rule 'direction=ingress,protocol=tcp,port=5432,v4-cidrs=[198.19.0.0/16]' \
+        --rule 'direction=ingress,protocol=tcp,port=5672,v4-cidrs=[198.19.0.0/16]' \
+        --rule 'direction=egress,protocol=any,v4-cidrs=[0.0.0.0/0]' --format json | jq -er .id)
+fi
+[[ "$(yc vpc security-group get "$group" --format json | jq -er .network_id)" == "$network" ]] ||
+    die 'The existing security group is in a different network.'
+
+account=$(resource_id autoservice-pr9-backends-boot iam service-account)
+if [[ -z "$account" ]]; then
+    account=$(yc iam service-account create --name autoservice-pr9-backends-boot \
+        --labels project=autoservice-pr9 --folder-id "$folder" --format json | jq -er .id)
+fi
+secret=$(resource_id autoservice-pr9-backends-credentials lockbox secret)
+if [[ -z "$secret" ]]; then
+    [[ -z "$vm_id" ]] || die 'The existing VM is missing its original Lockbox secret.'
+    secret=$(
+        python3 -c 'import json,secrets; print(json.dumps([{"key": k,"text_value":secrets.token_hex(24)} for k in ("pg_admin","pg_app","rabbit_app")]))' |
+            yc lockbox secret create --name autoservice-pr9-backends-credentials \
+                --labels project=autoservice-pr9 --folder-id "$folder" --payload - --format json | jq -er .id
+    )
+fi
+yc lockbox secret add-access-binding "$secret" --role lockbox.payloadViewer \
+    --service-account-id "$account" >/dev/null
+
+if [[ -z "$vm_id" ]]; then
+    cat > "$work/init.sh" <<'VM'
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+trap 'echo AUTOSERVICE_BACKENDS_FAILED >&2' ERR
+
+root=/opt/autoservice-pr9
+install -d -m 0700 "$root"
+secret=$(cat /etc/autoservice-pr9-secret-id)
+for ((i=1; i<=24; i++)); do
+    if token=$(curl -fsS --noproxy '*' --max-time 8 -H 'Metadata-Flavor: Google' \
+        http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token | jq -er .access_token) &&
+       payload=$(curl -fsS --max-time 15 -H "Authorization: Bearer $token" \
+        "https://payload.lockbox.api.cloud.yandex.net/lockbox/v1/secrets/$secret/payload"); then
+        break
+    fi
+    sleep 5
+done
+get_value() {
+    jq -er --arg key "$1" '.entries[] | select(.key == $key) | .textValue | select(test("^[a-f0-9]{48}$"))' <<<"$payload"
+}
+pg_admin=$(get_value pg_admin)
+pg_app=$(get_value pg_app)
+rabbit_app=$(get_value rabbit_app)
+unset token payload
+
+cat > "$root/pg-hba.conf" <<'HBA'
+local all postgres peer
+host clients autoservice 127.0.0.1/32 scram-sha-256
+host clients autoservice 198.19.0.0/16 scram-sha-256
+HBA
+chmod 644 "$root/pg-hba.conf"
+printf 'POSTGRES_DB=clients\nPOSTGRES_PASSWORD=%s\n' "$pg_admin" > "$root/postgres.env"
+printf "CREATE ROLE autoservice LOGIN PASSWORD '%s';\nALTER DATABASE clients OWNER TO autoservice;\n" \
+    "$pg_app" > "$root/init.sql"
+pg_uid=$(docker run --rm --network none --entrypoint id postgres:16-alpine -u postgres)
+chown "$pg_uid" "$root/init.sql"
+chmod 400 "$root/init.sql"
+
+printf 'RABBITMQ_DEFAULT_USER=autoservice\nRABBITMQ_DEFAULT_VHOST=autoservice\nRABBITMQ_DEFAULT_PASS=%s\n' \
+    "$rabbit_app" > "$root/rabbitmq.env"
+
+docker run -d --name autoservice-pr9-postgres --restart unless-stopped --network host --memory 768m \
+    --env-file "$root/postgres.env" -v autoservice-pr9-pgdata:/var/lib/postgresql/data \
+    -v "$root/pg-hba.conf:/etc/autoservice-pg-hba.conf:ro" \
+    -v "$root/init.sql:/docker-entrypoint-initdb.d/10-autoservice.sql:ro" postgres:16-alpine \
+    -c listen_addresses=0.0.0.0 -c hba_file=/etc/autoservice-pg-hba.conf -c password_encryption=scram-sha-256
+docker run -d --name autoservice-pr9-rabbitmq --restart unless-stopped --network host --memory 1g \
+    --env-file "$root/rabbitmq.env" -e RABBITMQ_NODENAME=rabbit@localhost \
+    -v autoservice-pr9-rabbitdata:/var/lib/rabbitmq rabbitmq:4.2-alpine
+
+for ((i=1; i<=60; i++)); do
+    if docker exec --env "PGPASSWORD=$pg_app" autoservice-pr9-postgres \
+        psql -h 127.0.0.1 -U autoservice -d clients -qAt -c 'select 1' >/dev/null 2>&1 &&
+       docker exec autoservice-pr9-rabbitmq rabbitmqctl authenticate_user autoservice "$rabbit_app" >/dev/null 2>&1; then
+        docker exec autoservice-pr9-rabbitmq rabbitmqctl set_user_tags autoservice >/dev/null
+        printf '%s\n' AUTOSERVICE_BACKENDS_READY | tee /dev/ttyS0
+        exit 0
+    fi
+    sleep 3
+done
+printf '%s\n' AUTOSERVICE_BACKENDS_FAILED | tee /dev/ttyS0 >&2
+exit 1
+VM
+    {
+        cat <<CONFIG
+#cloud-config
+package_update: true
+packages: [ca-certificates, curl, jq, docker.io]
+write_files:
+  - path: /etc/autoservice-pr9-secret-id
+    owner: root:root
+    permissions: '0600'
+    content: '$secret'
+  - path: /usr/local/sbin/autoservice-pr9-init
+    owner: root:root
+    permissions: '0700'
+    content: |
+CONFIG
+        sed 's/^/      /' "$work/init.sh"
+        printf '%s\n' 'runcmd:' '  - [/usr/local/sbin/autoservice-pr9-init]'
+    } > "$work/cloud-init.yaml"
+    say 'Creating one VM in ru-central1-a (2 vCPU at 20%, 2 GB RAM, 15 GB HDD).'
+    vm_id=$(yc compute instance create --name "$name" --hostname "$name" \
+        --folder-id "$folder" --zone "$zone" --labels project=autoservice-pr9 \
+        --platform standard-v3 --cores 2 --core-fraction 20 --memory 2 \
+        --create-boot-disk "image-id=$image,size=15,type=network-hdd" \
+        --network-interface "subnet-id=$subnet,nat-ip-version=ipv4,security-group-ids=$group" \
+        --service-account-id "$account" --metadata-from-file "user-data=$work/cloud-init.yaml" \
+        --format json | jq -er .id)
+fi
+
+say "VM ID: $vm_id. Waiting for PostgreSQL and RabbitMQ to accept authenticated connections."
+ready=false
+for ((i=1; i<=90; i++)); do
+    out=$(yc compute instance get-serial-port-output "$vm_id" --port 1 2>/dev/null || true)
+    if grep -Eq '^[[:space:]]*AUTOSERVICE_BACKENDS_READY[[:space:]]*$' <<<"$out"; then ready=true; break; fi
+    if grep -Eq '^[[:space:]]*AUTOSERVICE_BACKENDS_FAILED[[:space:]]*$' <<<"$out"; then break; fi
+    sleep 10
+done
+[[ "$ready" == true ]] || die "VM $vm_id did not report readiness. Check its serial output in Compute Cloud."
+
+vm=$(yc compute instance get "$vm_id" --format json)
+ip=$(jq -er '.network_interfaces[0].primary_v4_address.address' <<<"$vm")
+if jq -e '.network_interfaces[0].primary_v4_address.one_to_one_nat.address != null' <<<"$vm" >/dev/null; then
+    yc compute instance remove-one-to-one-nat "$vm_id" --network-interface-index 0 >/dev/null ||
+        say "The temporary public IP could not be removed from VM $vm_id."
+fi
+pg_app=$(yc lockbox payload get "$secret" --key pg_app)
+rabbit_app=$(yc lockbox payload get "$secret" --key rabbit_app)
+[[ "$pg_app" =~ ^[a-f0-9]{48}$ && "$rabbit_app" =~ ^[a-f0-9]{48}$ ]] ||
+    die 'The Lockbox passwords do not match the initialized VM format.'
+printf 'postgresql://autoservice:%s@%s:5432/clients' "$pg_app" "$ip" | gh secret set ENV_POSTGRES_URL -R "$repo"
+printf 'amqp://autoservice:%s@%s:5672/autoservice' "$rabbit_app" "$ip" | gh secret set ENV_AMQP_URL -R "$repo"
+gh variable set YC_NETWORK_ID -R "$repo" --body "$network"
+gh variable set AUTOSERVICE_DEPLOY_YC -R "$repo" --body true
+say "AUTOSERVICE CLOUD READY ($vm_id, $ip)"
