@@ -240,7 +240,8 @@ CONFIG
         say "The old VM was retained as $old_name."
     fi
     say 'Creating one VM in ru-central1-a (2 vCPU at 20%, 2 GB RAM, 15 GB HDD).'
-    vm_id=$(yc compute instance create --name "$name" --hostname "$name" \
+    vm_hostname="$name-$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
+    vm_id=$(yc compute instance create --name "$name" --hostname "$vm_hostname" \
         --folder-id "$folder" --zone "$zone" --labels project=autoservice-pr9 \
         --platform standard-v3 --cores 2 --core-fraction 20 --memory 2 \
         --create-boot-disk "image-id=$image,size=15,type=network-hdd" \
