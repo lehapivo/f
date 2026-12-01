@@ -63,6 +63,16 @@ subnet=$(yc vpc subnet list --folder-id "$folder" --format json |
     jq -er --arg net "$network" --arg zone "$zone" \
         '[.[] | select(.network_id == $net and .zone_id == $zone)][0].id')
 vm_id=$(resource_id "$name" compute instance)
+failed_vm=
+if [[ -n "$vm_id" && "${AUTOSERVICE_REPLACE_FAILED:-}" == yes ]]; then
+    serial=$(yc compute instance get-serial-port-output "$vm_id" --port 1)
+    if grep -Fq 'AUTOSERVICE_BACKENDS_READY' <<<"$serial" ||
+       ! grep -Fq 'AUTOSERVICE_BACKENDS_FAILED' <<<"$serial"; then
+        die "VM $vm_id has no confirmed bootstrap failure. It was left unchanged."
+    fi
+    failed_vm=$vm_id
+    vm_id=
+fi
 read_image() {
     local candidate
     candidate=$(yc compute image get --id "$1" --format json 2>/dev/null) || return 1
@@ -124,7 +134,7 @@ if [[ -z "$account" ]]; then
 fi
 secret=$(resource_id autoservice-pr9-backends-credentials lockbox secret)
 if [[ -z "$secret" ]]; then
-    [[ -z "$vm_id" ]] || die 'The existing VM is missing its original Lockbox secret.'
+    [[ -z "$vm_id" && -z "$failed_vm" ]] || die 'The existing VM is missing its original Lockbox secret.'
     secret=$(
         python3 -c 'import json,secrets; print(json.dumps([{"key": k,"text_value":secrets.token_hex(24)} for k in ("pg_admin","pg_app","rabbit_app")]))' |
             yc lockbox secret create --name autoservice-pr9-backends-credentials \
@@ -139,10 +149,10 @@ if [[ -z "$vm_id" ]]; then
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
-trap 'echo AUTOSERVICE_BACKENDS_FAILED >&2' ERR
+trap 'printf "Autoservice setup failed at line %s.\n" "$LINENO" >&2; printf "%s\n" AUTOSERVICE_BACKENDS_FAILED >/dev/ttyS0' ERR
 
 root=/opt/autoservice-pr9
-install -d -m 0700 "$root"
+install -d -m 0700 /opt/autoservice-pr9
 secret=$(cat /etc/autoservice-pr9-secret-id)
 for ((i=1; i<=24; i++)); do
     if token=$(curl -fsS --noproxy '*' --max-time 8 -H 'Metadata-Flavor: Google' \
@@ -156,9 +166,11 @@ done
 get_value() {
     jq -er --arg key "$1" '.entries[] | select(.key == $key) | .textValue | select(test("^[a-f0-9]{48}$"))' <<<"$payload"
 }
+[[ -n "${payload:-}" ]] || { echo 'Lockbox payload is unavailable.' >&2; false; }
 pg_admin=$(get_value pg_admin)
 pg_app=$(get_value pg_app)
 rabbit_app=$(get_value rabbit_app)
+echo 'Lockbox credentials verified. Preparing the database and broker.'
 unset token payload
 
 cat > "$root/pg-hba.conf" <<'HBA'
@@ -212,11 +224,21 @@ write_files:
   - path: /usr/local/sbin/autoservice-pr9-init
     owner: root:root
     permissions: '0700'
-    content: |
+    encoding: b64
 CONFIG
-        sed 's/^/      /' "$work/init.sh"
+        printf '    content: %s\n' "$(base64 -w 0 "$work/init.sh")"
         printf '%s\n' 'runcmd:' '  - [/usr/local/sbin/autoservice-pr9-init]'
     } > "$work/cloud-init.yaml"
+    if [[ -n "$failed_vm" ]]; then
+        say "Stopping the failed VM $failed_vm and retaining its disk."
+        status=$(yc compute instance get "$failed_vm" --format json | jq -er .status)
+        if [[ "$status" != STOPPED ]]; then
+            yc compute instance stop "$failed_vm" >/dev/null
+        fi
+        old_name="$name-failed-${failed_vm: -6}"
+        yc compute instance update "$failed_vm" --new-name "$old_name" >/dev/null
+        say "The old VM was retained as $old_name."
+    fi
     say 'Creating one VM in ru-central1-a (2 vCPU at 20%, 2 GB RAM, 15 GB HDD).'
     vm_id=$(yc compute instance create --name "$name" --hostname "$name" \
         --folder-id "$folder" --zone "$zone" --labels project=autoservice-pr9 \
@@ -232,7 +254,7 @@ ready=false
 for ((i=1; i<=90; i++)); do
     out=$(yc compute instance get-serial-port-output "$vm_id" --port 1 2>/dev/null || true)
     if grep -Eq '^[[:space:]]*AUTOSERVICE_BACKENDS_READY[[:space:]]*$' <<<"$out"; then ready=true; break; fi
-    if grep -Eq '^[[:space:]]*AUTOSERVICE_BACKENDS_FAILED[[:space:]]*$' <<<"$out"; then break; fi
+    if grep -Fq 'AUTOSERVICE_BACKENDS_FAILED' <<<"$out"; then break; fi
     sleep 10
 done
 [[ "$ready" == true ]] || die "VM $vm_id did not report readiness. Check its serial output in Compute Cloud."
