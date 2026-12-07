@@ -44,15 +44,13 @@ jobs:
               assert all(s in page.locator('body').inner_text() for s in services)
               page.screenshot(path=path / 'prometheus-targets.jpg', full_page=True, type='jpeg', quality=81)
               page.goto(base + '/query?' + urlencode({'g0.expr':expr, 'g0.tab':'table'}), wait_until='domcontentloaded')
-              try:
-              page.get_by_text('appointments', exact=False).last.wait_for(timeout=12000)
-          except Exception:
-              page.get_by_role('button', name='Execute', exact=True).click()
+              page.get_by_role('button', name='Execute', exact=True).click(timeout=15000)
               page.get_by_text('appointments', exact=False).last.wait_for(timeout=15000)
               assert all(s in page.locator('body').inner_text() for s in services)
               page.screenshot(path=path / 'prometheus-http.jpg', full_page=True, type='jpeg', quality=83)
           PY
-      - uses: actions/upload-artifact@v4
+      - if: always()
+        uses: actions/upload-artifact@v4
         with:
           name: pr10-prometheus-evidence
           path: metrics-evidence/
