@@ -1,0 +1,57 @@
+name: PR10 metrics evidence
+on:
+  push:
+    branches: [autoservice-pr10-metrics-evidence]
+    paths: [.github/workflows/pr10-metrics-evidence.yml]
+permissions:
+  contents: read
+jobs:
+  capture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      COMPOSE_FILE: docker-compose.yaml:compose.observability.yaml
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install playwright
+      - run: docker compose up --build -d --wait
+      - run: python observability/smoke.py
+      - name: Capture actual Prometheus data
+        run: |
+          mkdir -p metrics-evidence
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          from urllib.parse import urlencode
+          from urllib.request import urlopen
+          from playwright.sync_api import sync_playwright
+          base = 'http://127.0.0.1:9090'
+          expr = 'sum by (service, status) (autoservice_http_requests_total{status=~"200|404"})'
+          services = {'clients', 'appointments', 'orders', 'diagnostics', 'repairs', 'warehouse', 'billing', 'payments'}
+          path = Path('metrics-evidence')
+          with urlopen(base + '/api/v1/query?' + urlencode({'query': expr})) as response:
+              result = json.load(response)['data']['result']
+          assert {(r['metric']['service'], r['metric']['status']) for r in result if float(r['value'][1]) > 0} == {(s, code) for s in services for code in ('200', '404')}
+          (path / 'http-metrics.json').write_text(json.dumps(result, indent=2))
+          with sync_playwright() as p:
+              browser = p.chromium.launch(channel='chrome', args=['--no-sandbox'])
+              page = browser.new_page(viewport={'width': 1180, 'height': 850})
+              page.goto(base + '/targets', wait_until='networkidle')
+              page.get_by_text('autoservice', exact=True).first.wait_for()
+              assert all(s in page.locator('body').inner_text() for s in services)
+              page.screenshot(path=path / 'prometheus-targets.jpg', full_page=True, type='jpeg', quality=81)
+              page.goto(base + '/query?' + urlencode({'g0.expr':expr, 'g0.tab':'table'}), wait_until='networkidle')
+              page.get_by_text('appointments', exact=False).last.wait_for()
+              assert all(s in page.locator('body').inner_text() for s in services)
+              page.screenshot(path=path / 'prometheus-http.jpg', full_page=True, type='jpeg', quality=83)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pr10-prometheus-evidence
+          path: metrics-evidence/
+          if-no-files-found: error
+      - if: always()
+        run: docker compose down -v
