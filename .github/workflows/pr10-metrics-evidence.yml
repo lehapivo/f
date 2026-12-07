@@ -39,12 +39,16 @@ jobs:
           with sync_playwright() as p:
               browser = p.chromium.launch(channel='chrome', args=['--no-sandbox'])
               page = browser.new_page(viewport={'width': 1180, 'height': 850})
-              page.goto(base + '/targets', wait_until='networkidle')
-              page.get_by_text('autoservice', exact=True).first.wait_for()
+              page.goto(base + '/targets', wait_until='domcontentloaded')
+              page.get_by_text('appointments', exact=False).first.wait_for(timeout=15000)
               assert all(s in page.locator('body').inner_text() for s in services)
               page.screenshot(path=path / 'prometheus-targets.jpg', full_page=True, type='jpeg', quality=81)
-              page.goto(base + '/query?' + urlencode({'g0.expr':expr, 'g0.tab':'table'}), wait_until='networkidle')
-              page.get_by_text('appointments', exact=False).last.wait_for()
+              page.goto(base + '/query?' + urlencode({'g0.expr':expr, 'g0.tab':'table'}), wait_until='domcontentloaded')
+              try:
+              page.get_by_text('appointments', exact=False).last.wait_for(timeout=12000)
+          except Exception:
+              page.get_by_role('button', name='Execute', exact=True).click()
+              page.get_by_text('appointments', exact=False).last.wait_for(timeout=15000)
               assert all(s in page.locator('body').inner_text() for s in services)
               page.screenshot(path=path / 'prometheus-http.jpg', full_page=True, type='jpeg', quality=83)
           PY
